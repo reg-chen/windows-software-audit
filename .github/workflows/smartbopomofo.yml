@@ -33,8 +33,17 @@ jobs:
           Write-Host 'Official installer hash and Windows Authenticode validation passed.'
           Invoke-WebRequest -UseBasicParsing -Uri 'https://download.sysinternals.com/files/Sysmon.zip' -OutFile $zip
           Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $root 'sysmon')
+          $sysmon=Join-Path $root 'sysmon\Sysmon64.exe'
+          $sysSig=Get-AuthenticodeSignature -LiteralPath $sysmon
+          Write-Host ('Sysmon Authenticode: '+$sysSig.Status+'; '+$sysSig.SignerCertificate.Subject)
+          Write-Host ('Existing Sysmon services: '+((Get-Service -Name Sysmon,Sysmon64 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', '))
+          $auditError=$null
           try {
             & $collector -InstallerPath $installer -ExpectedSha256 $expected -Publisher 'TuoYu Technology LTD.' -DisposableVM -AllowHostedIntegrationTest -AutoUninstallNewEntry -SysmonPath (Join-Path $root 'sysmon\Sysmon64.exe') -IdleSeconds 180 -OutputDirectory $reports
+          } catch {
+            $auditError=$_
+            Write-Host ('Collector exception: '+$_.Exception.Message)
+            Write-Host ('Collector location: '+$_.InvocationInfo.PositionMessage)
           } finally {
             function Read-Report($name) {
               $p=Join-Path $reports ($name+'.json')
@@ -45,7 +54,7 @@ jobs:
             }
             $summary=Read-Report 'summary'
             if ($summary) {
-              Print-Report 'Observation' ($summary | Select-Object Status,InputTest,Sysmon,InstallExitCode,UninstallExitCode,Uninstall,ErrorStage,SysmonExportError,EventCounts,SysmonOldestRecord,StartedUtc,IdleStartUtc,FinishedUtc)
+              Print-Report 'Observation' ($summary | Select-Object Status,InputTest,Sysmon,InstallExitCode,UninstallExitCode,Uninstall,ErrorStage,Error,SysmonExportError,EventCounts,SysmonOldestRecord,StartedUtc,IdleStartUtc,FinishedUtc)
             }
             $apps=@(Read-Report 'new-applications' | Where-Object { $_ })
             Print-Report 'New applications' @($apps | Select-Object DisplayName,DisplayVersion,Publisher)
@@ -79,5 +88,6 @@ jobs:
             Print-Report 'Attributed network endpoints' @($related | Where-Object { $_.Id -eq 3 -and $_.Data.DestinationIp -match '^[0-9a-fA-F:.]+$' } | ForEach-Object { [pscustomobject]@{Image=[IO.Path]::GetFileName($_.Data.Image);Protocol=$_.Data.Protocol;IP=$_.Data.DestinationIp;Port=$_.Data.DestinationPort} } | Sort-Object Image,Protocol,IP,Port -Unique | Select-Object -First 100)
             Print-Report 'Attributed DNS names (bounded)' @($related | Where-Object { $_.Id -eq 22 -and $_.Data.QueryName -match '^[a-zA-Z0-9.-]{1,100}$' } | ForEach-Object {$_.Data.QueryName} | Sort-Object -Unique | Select-Object -First 50)
             Write-Host 'Scope: installation, idle and attempted uninstall only; no account, AI, or verified IME input. No raw reports or sample uploaded.'
-            if (-not $summary -or $summary.SysmonExportError -or $summary.Sysmon -ne 'Enabled' -or -not $ids.Count) { throw 'Insufficient monitoring evidence; do not interpret as a clean result.' }
           }
+          if ($auditError) { throw $auditError }
+          if (-not $summary -or $summary.SysmonExportError -or $summary.Sysmon -ne 'Enabled' -or -not $ids.Count) { throw 'Insufficient monitoring evidence; do not interpret as a clean result.' }
