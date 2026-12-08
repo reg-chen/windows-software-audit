@@ -125,8 +125,7 @@ function Print-Network($label,$set) {
     Print-Report "$label DNS" @($set | Where-Object { $_.Id -eq 22 -and $_.Data.QueryName -match '^[a-zA-Z0-9.-]{1,100}$' } | ForEach-Object {$_.Data.QueryName} | Sort-Object -Unique | Select-Object -First 50)
 }
 Print-Report 'Attributed process names' @($related | Where-Object Id -eq 1 | ForEach-Object {[IO.Path]::GetFileName($_.Data.Image)} | Sort-Object -Unique)
-# Show executable identity, parent identity and selected switches, not raw command lines.
-# This is sufficient to distinguish common installer tools without exposing arbitrary arguments.
+# Report command lines only for the attributed installer tools; no runner environment or unrelated processes.
 $toolsOfInterest=@('powershell.exe','cmd.exe','csc.exe','cvtres.exe','icacls.exe','regsvr32.exe','VC_redist.x64.exe','VC_redist.x86.exe')
 foreach ($e in @($related | Where-Object { $_.Id -eq 1 -and [IO.Path]::GetFileName($_.Data.Image) -in $toolsOfInterest } | Sort-Object TimeUtc)) {
     $command=[string]$e.Data.CommandLine
@@ -134,7 +133,7 @@ foreach ($e in @($related | Where-Object { $_.Id -eq 1 -and [IO.Path]::GetFileNa
     $features=@([regex]::Matches($command,'(?i)\b(?:Add-Type|New-ItemProperty|Set-ItemProperty|Remove-ItemProperty|Register-ScheduledTask|Unregister-ScheduledTask|Start-Process|Get-ItemProperty|Invoke-WebRequest|Invoke-RestMethod|DownloadString|FromBase64String|EncodedCommand|ExecutionPolicy|bypass|regsvr32|icacls|grant|inheritance|quiet|norestart)\b') | ForEach-Object {$_.Value} | Sort-Object -Unique)
     $hashAlgorithm=[Security.Cryptography.SHA256]::Create()
     try { $commandHash=([BitConverter]::ToString($hashAlgorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes($command)))).Replace('-','') } finally {$hashAlgorithm.Dispose()}
-    Print-Report 'Installer tool process' ([pscustomobject]@{TimeUtc=$e.TimeUtc;Image=[IO.Path]::GetFileName($e.Data.Image);PID=$e.Data.ProcessId;Parent=[IO.Path]::GetFileName($e.Data.ParentImage);Switches=$switches;RecognizedTerms=$features;CommandLineSHA256=$commandHash})
+    Print-Report 'Installer tool process' ([pscustomobject]@{TimeUtc=$e.TimeUtc;Image=[IO.Path]::GetFileName($e.Data.Image);PID=$e.Data.ProcessId;Parent=[IO.Path]::GetFileName($e.Data.ParentImage);Switches=$switches;RecognizedTerms=$features;CommandLineSHA256=$commandHash;CommandLine=$command})
 }
 Print-Network 'Attributed' $related
 Print-Report 'Other hosts loading installed modules' @($hostEvents | Where-Object { $_.Id -eq 7 -and $_.Data.ImageLoaded -iin $known } | ForEach-Object { [pscustomobject]@{Host=[IO.Path]::GetFileName($_.Data.Image);Module=[IO.Path]::GetFileName($_.Data.ImageLoaded)} } | Sort-Object Host,Module -Unique | Select-Object -First 100)
@@ -174,6 +173,9 @@ if (Test-Path -LiteralPath $csv) {
         if ($at -lt $idleEnd) { return 'Idle' }
         return 'Post-observation'
     }
+    $aclEvents=@{}
+    $aclEventLimit=2000
+    $aclOmitted=0
     $sensitive=@{}
     $sensitiveLimit=500
     $sensitiveOmitted=0
@@ -188,6 +190,13 @@ if (Test-Path -LiteralPath $csv) {
         elseif ($hostKeys.ContainsKey($key)) { $group='Host';$hostMatched++ }
         else { return }
         $path=$_.Path
+        if ($_.Operation -match '^(SetSecurityFile|RegSetKeySecurity|SetSecurityKey)$') {
+            $aclKey=ConvertTo-Json -Compress -InputObject @($group,$_.'Process Name',[string]$_.PID,$_.Operation,$_.Result,$path)
+            if ($aclEvents.ContainsKey($aclKey)) { $aclEvents[$aclKey].Count++ }
+            elseif ($aclEvents.Count -lt $aclEventLimit) {
+                $aclEvents[$aclKey]=[pscustomobject]@{Group=$group;Phase=Get-Phase $_.'Time of Day';Process=$_.'Process Name';PID=$_.PID;Operation=$_.Operation;Result=$_.Result;Path=$path;Detail=$_.Detail;Count=1}
+            } else { $aclOmitted++ }
+        }
         $category=if ($path -match '(?i)\\(Login Data|Cookies|Local State|logins\.json|key4\.db)(?:$|[-.])|\\(Microsoft\\Credentials|Microsoft\\Protect|\.ssh)\\') {'Credential-store path'}
             elseif ($path -match '(?i)\\(Documents|Desktop|Downloads)\\') {'User files'}
             elseif ($path -match '(?i)\\AppData\\') {'AppData'}
@@ -216,6 +225,64 @@ if (Test-Path -LiteralPath $csv) {
     foreach ($entry in @($sensitive.Values | Sort-Object Category,Phase,Process,Path,Operation,Result)) {
         Print-Report 'Sensitive operation' $entry
     }
+    Print-Report 'ACL operation coverage' ([pscustomobject]@{UniqueGroups=$aclEvents.Count;OmittedEvents=$aclOmitted})
+    foreach ($entry in @($aclEvents.Values | Sort-Object Process,Path,Operation)) { Print-Report 'ACL operation' $entry }
+    # Post-install DACLs of installed binaries, their directory ancestors, and
+    # observed ACL modification targets. An ACE is not an effective-access check.
+    $aclTargets=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($b in $bins) {
+        if (-not $b.Path) { continue }
+        [void]$aclTargets.Add([string]$b.Path)
+        $parent=Split-Path -Parent $b.Path
+        while ($parent -and $parent -ne [IO.Path]::GetPathRoot($parent)) {
+            [void]$aclTargets.Add($parent)
+            $parent=Split-Path -Parent $parent
+        }
+    }
+    foreach ($a in $apps) {
+        if ($a.InstallLocation) { [void]$aclTargets.Add([string]$a.InstallLocation) }
+    }
+    foreach ($entry in $aclEvents.Values) {
+        if ($entry.Result -ne 'SUCCESS') { continue }
+        $target=[string]$entry.Path
+        if ($target -match '^(HKLM|HKCU|HKCR|HKU|HKCC)\\') {
+            $target=$target -replace '^HKLM\\','Registry::HKEY_LOCAL_MACHINE\' -replace '^HKCU\\','Registry::HKEY_CURRENT_USER\' -replace '^HKCR\\','Registry::HKEY_CLASSES_ROOT\' -replace '^HKU\\','Registry::HKEY_USERS\' -replace '^HKCC\\','Registry::HKEY_CURRENT_CONFIG\'
+        }
+        if ($target -match '^(Registry::HKEY_|[A-Za-z]:\\)') { [void]$aclTargets.Add($target) }
+    }
+    $tip='DDB7D74D-86E1-47F9-936C-94ADA7E026D4'
+    foreach ($key in @(
+        ('HKLM:\SOFTWARE\Microsoft\CTF\TIP\{'+$tip+'}'),
+        ('HKLM:\SOFTWARE\WOW6432Node\Microsoft\CTF\TIP\{'+$tip+'}'),
+        ('HKCU:\SOFTWARE\Microsoft\CTF\TIP\{'+$tip+'}'),
+        ('HKLM:\SOFTWARE\Classes\CLSID\{'+$tip+'}'),
+        ('HKLM:\SOFTWARE\Classes\WOW6432Node\CLSID\{'+$tip+'}'),
+        ('HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID\{'+$tip+'}'),
+        ('HKCU:\SOFTWARE\Classes\CLSID\{'+$tip+'}')
+    )) {
+        if (Test-Path -LiteralPath $key) {
+            [void]$aclTargets.Add($key)
+            foreach ($sub in @(Get-ChildItem -LiteralPath $key -Recurse -ErrorAction SilentlyContinue)) { [void]$aclTargets.Add($sub.PSPath) }
+        }
+    }
+    $aclRead=0
+    $aclMissing=0
+    $aclFailed=0
+    $aclCap=2500
+    foreach ($target in @($aclTargets | Sort-Object | Select-Object -First $aclCap)) {
+        try {
+            if (-not (Test-Path -LiteralPath $target)) { $aclMissing++; Print-Report 'ACL target missing' $target; continue }
+            $acl=Get-Acl -LiteralPath $target -ErrorAction Stop
+            $rules=@(foreach ($ace in $acl.Access) {
+                $sid=try { $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { [string]$ace.IdentityReference }
+                $rights=if ($ace.PSObject.Properties['FileSystemRights']) {[string]$ace.FileSystemRights} elseif ($ace.PSObject.Properties['RegistryRights']) {[string]$ace.RegistryRights} else {'Unknown'}
+                [pscustomobject]@{Principal=[string]$ace.IdentityReference;SID=$sid;Type=[string]$ace.AccessControlType;Rights=$rights;Inherited=$ace.IsInherited;Inheritance=[string]$ace.InheritanceFlags;Propagation=[string]$ace.PropagationFlags}
+            })
+            Print-Report 'Post-install ACL' ([pscustomobject]@{Path=$target;Owner=$acl.Owner;Protected=$acl.AreAccessRulesProtected;SDDL=$acl.Sddl;Rules=$rules})
+            $aclRead++
+        } catch { $aclFailed++; Print-Report 'ACL read error' ([pscustomobject]@{Path=$target;Error=$_.Exception.Message}) }
+    }
+    Print-Report 'Post-install ACL coverage' ([pscustomobject]@{Targets=$aclTargets.Count;Read=$aclRead;Missing=$aclMissing;Failed=$aclFailed;Omitted=[Math]::Max(0,$aclTargets.Count-$aclCap);EffectiveAccessTest='Not performed';Baseline='Not collected for arbitrary targets'})
     Print-Report 'Procmon top attributed/host operations' @($counts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 60 | ForEach-Object {[pscustomobject]@{CategoryOperationResult=$_.Key;Count=$_.Value}})
     if (-not $total -or -not $matched) { throw 'Procmon has no attributed events; observation incomplete.' }
 }
