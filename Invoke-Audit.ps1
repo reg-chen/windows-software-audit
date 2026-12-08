@@ -8,6 +8,8 @@ param(
     [Parameter(Mandatory,ParameterSetName='Installer')][switch]$DisposableVM,
     [string[]]$InstallArguments = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'),
     [string]$SysmonPath,
+    [switch]$AllowHostedIntegrationTest,
+    [switch]$AutoUninstallNewEntry,
     [string]$UninstallDisplayName,
     [string[]]$UninstallArguments = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'),
     [ValidateRange(5,900)][int]$IdleSeconds = 120,
@@ -83,7 +85,7 @@ $sysmonStart=$null
 $metadata=[ordered]@{Mode=$PSCmdlet.ParameterSetName;StartedUtc=$started.ToUniversalTime().ToString('o');InputTest='Not performed';Sysmon='Not enabled';Status='Incomplete'}
 try {
     if (-not $Fixture) {
-        if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -ne 'self-hosted') { throw 'Third-party execution is disabled on GitHub-hosted runners.' }
+        if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -ne 'self-hosted' -and -not $AllowHostedIntegrationTest) { throw 'Hosted integration test requires explicit opt-in.' }
         $principal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
         if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run as administrator inside a disposable Windows VM.' }
         if (-not $SysmonPath) { throw 'Provide a Microsoft-signed Sysmon64.exe for dynamic monitoring.' }
@@ -114,6 +116,8 @@ try {
         if ($exit -ne 0) { throw "Sysmon setup failed: $exit" }
         if (-not (Get-WinEvent -ListLog $sysmonLog -ErrorAction Stop).IsEnabled) { throw 'Sysmon event channel is disabled.' }
         $sysmonStart=Get-Date
+        & wevtutil.exe sl $sysmonLog /ms:268435456
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot expand Sysmon log.' }
         $metadata.Sysmon='Enabled'
     } else {
         $roots += 'HKCU:\Software\WindowsSoftwareAuditFixture'
@@ -140,6 +144,23 @@ try {
     if ($Fixture) {
         $delta=Compare-Snapshot $before $installed
         if (-not @($delta.Registry | Where-Object { $_.Change -eq '=>' -and $_.Item.Name -eq 'Marker' -and $_.Item.Value -match 'fixture-only' }).Count) { throw 'Fixture registry addition was not detected.' }
+    }
+    if (-not $Fixture) {
+        $newEntries=@($installed.Uninstall | Where-Object { $_.PSPath -notin @($before.Uninstall.PSPath) })
+        Save-Json 'new-applications' $newEntries
+        $binaries=@(foreach ($entry in $newEntries) {
+            $location=$entry.InstallLocation
+            if (-not $location -or -not (Test-Path -LiteralPath $location -PathType Container)) { continue }
+            $resolved=(Resolve-Path -LiteralPath $location).Path.TrimEnd('\')
+            $allowed=@($env:ProgramFiles,[Environment]::GetEnvironmentVariable('ProgramFiles(x86)'),(Join-Path $env:LOCALAPPDATA 'Programs')) | Where-Object { $_ }
+            if (-not @($allowed | Where-Object { $resolved.StartsWith($_.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
+            Get-ChildItem -LiteralPath $resolved -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.exe','.dll','.sys' } | Select-Object -First 200 | ForEach-Object { Signature $_.FullName }
+        })
+        Save-Json 'installed-binaries' $binaries
+        if ($AutoUninstallNewEntry -and -not $UninstallDisplayName) {
+            if ($newEntries.Count -eq 1) { $UninstallDisplayName=$newEntries[0].DisplayName }
+            else { $metadata.Uninstall='Skipped: no unique new uninstall entry' }
+        }
     }
     if ($InteractiveInput -and -not $Fixture) {
         $stage='input'
@@ -169,7 +190,7 @@ try {
     } elseif ($InteractiveInput) {
         Read-Host 'Uninstall the application through Settings, then press Enter' | Out-Null
         $metadata.Uninstall='Operator prompted; not independently confirmed'
-    } else { $metadata.Uninstall='Not performed' }
+    } elseif (-not $metadata.Uninstall) { $metadata.Uninstall='Not performed' }
     $after=Snapshot
     Save-Json 'after-uninstall' $after
     Save-Json 'remaining-delta' (Compare-Snapshot $before $after)
