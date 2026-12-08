@@ -38,6 +38,18 @@ jobs:
           $sysSig=Get-AuthenticodeSignature -LiteralPath $sysmon
           Write-Host ('Sysmon Authenticode: '+$sysSig.Status+'; '+$sysSig.SignerCertificate.Subject)
           Write-Host ('Existing Sysmon services: '+((Get-Service -Name Sysmon,Sysmon64 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', '))
+          function Read-Report($name) {
+            $p=Join-Path $reports ($name+'.json')
+            if (Test-Path -LiteralPath $p) {
+              $decoded=Get-Content -LiteralPath $p -Raw | ConvertFrom-Json
+              foreach ($item in $decoded) { if ($null -ne $item) { Write-Output $item } }
+            }
+          }
+          New-Item -ItemType Directory -Path $reports -Force | Out-Null
+          '[{"Id":1,"Data":{"ProcessGuid":"fixture-a"}},{"Id":3,"Data":{"ProcessGuid":"fixture-a"}}]' | Set-Content -LiteralPath (Join-Path $reports 'parser-fixture.json')
+          $fixture=@(Read-Report 'parser-fixture' | Where-Object Id -eq 1)
+          if ($fixture.Count -ne 1 -or $fixture[0].Data.ProcessGuid -ne 'fixture-a') { throw 'JSON event parser fixture failed.' }
+          Remove-Item -LiteralPath (Join-Path $reports 'parser-fixture.json')
           $auditError=$null
           try {
             & $collector -InstallerPath $installer -ExpectedSha256 $expected -Publisher 'TuoYu Technology LTD.' -DisposableVM -AllowHostedIntegrationTest -AutoUninstallNewEntry -SysmonPath (Join-Path $root 'sysmon\Sysmon64.exe') -IdleSeconds 180 -OutputDirectory $reports
@@ -46,10 +58,6 @@ jobs:
             Write-Host ('Collector exception: '+$_.Exception.Message)
             Write-Host ('Collector location: '+$_.InvocationInfo.PositionMessage)
           } finally {
-            function Read-Report($name) {
-              $p=Join-Path $reports ($name+'.json')
-              if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json }
-            }
             function Print-Report($name,$data) {
               Write-Host ($name+': '+(ConvertTo-Json -InputObject $data -Compress -Depth 7))
             }
@@ -72,7 +80,8 @@ jobs:
             }
             $events=@(Read-Report 'sysmon-events' | Where-Object { $_ })
             $creation=@($events | Where-Object Id -eq 1)
-            $known=@($bins.Path)
+            $known=@($bins | ForEach-Object {$_.Path})
+            Print-Report 'Parsed report record counts' ([pscustomobject]@{Applications=$apps.Count;Binaries=$bins.Count;Events=$events.Count;ProcessCreation=$creation.Count})
             $ids=New-Object 'System.Collections.Generic.HashSet[string]'
             foreach ($e in $creation) {
               if (($e.Data.Image -ieq $installer -or $e.Data.Image -iin $known) -and $e.Data.ProcessGuid) { [void]$ids.Add($e.Data.ProcessGuid) }
@@ -87,6 +96,18 @@ jobs:
             Print-Report 'Attributed event counts (process tree and detected installed binary paths only)' @($related | Group-Object Id | Select-Object Name,Count)
             Print-Report 'Attributed processes' @($related | Where-Object Id -eq 1 | ForEach-Object {[IO.Path]::GetFileName($_.Data.Image)} | Sort-Object -Unique)
             Print-Report 'Attributed network endpoints' @($related | Where-Object { $_.Id -eq 3 -and $_.Data.DestinationIp -match '^[0-9a-fA-F:.]+$' } | ForEach-Object { [pscustomobject]@{Image=[IO.Path]::GetFileName($_.Data.Image);Protocol=$_.Data.Protocol;IP=$_.Data.DestinationIp;Port=$_.Data.DestinationPort} } | Sort-Object Image,Protocol,IP,Port -Unique | Select-Object -First 100)
+            $dllHosts=New-Object 'System.Collections.Generic.HashSet[string]'
+            foreach ($e in $events) {
+              if ($e.Id -eq 7 -and $e.Data.ImageLoaded -iin $known -and $e.Data.ProcessGuid -and -not $ids.Contains($e.Data.ProcessGuid)) { [void]$dllHosts.Add($e.Data.ProcessGuid) }
+            }
+            $hostEvents=@($events | Where-Object { $_.Data.ProcessGuid -and $dllHosts.Contains($_.Data.ProcessGuid) })
+            Print-Report 'Other processes loading installed binaries (not causal attribution)' @($hostEvents | Where-Object { $_.Id -eq 7 -and $_.Data.ImageLoaded -iin $known } | ForEach-Object { [pscustomobject]@{Host=[IO.Path]::GetFileName($_.Data.Image);Module=[IO.Path]::GetFileName($_.Data.ImageLoaded)} } | Sort-Object Host,Module -Unique | Select-Object -First 100)
+            Print-Report 'Network in these host processes (not attributable to IME alone)' @($hostEvents | Where-Object { $_.Id -eq 3 -and $_.Data.DestinationIp -match '^[0-9a-fA-F:.]+ @($related | Where-Object { $_.Id -eq 22 -and $_.Data.QueryName -match '^[a-zA-Z0-9.-]{1,100}$' } | ForEach-Object {$_.Data.QueryName} | Sort-Object -Unique | Select-Object -First 50)
+            Write-Host 'Scope: installation, idle and attempted uninstall only; no account, AI, or verified IME input. No raw reports or sample uploaded.'
+          }
+          if ($auditError) { throw $auditError }
+          if (-not $summary -or $summary.SysmonExportError -or $summary.Sysmon -ne 'Enabled' -or -not $ids.Count -or $events.Count -ne [int](($summary.EventCounts | Measure-Object -Property Count -Sum).Sum)) { throw 'Insufficient monitoring evidence; do not interpret as a clean result.' }
+ } | ForEach-Object { [pscustomobject]@{Image=[IO.Path]::GetFileName($_.Data.Image);Protocol=$_.Data.Protocol;IP=$_.Data.DestinationIp;Port=$_.Data.DestinationPort} } | Sort-Object Image,Protocol,IP,Port -Unique | Select-Object -First 100)
             Print-Report 'Attributed DNS names (bounded)' @($related | Where-Object { $_.Id -eq 22 -and $_.Data.QueryName -match '^[a-zA-Z0-9.-]{1,100}$' } | ForEach-Object {$_.Data.QueryName} | Sort-Object -Unique | Select-Object -First 50)
             Write-Host 'Scope: installation, idle and attempted uninstall only; no account, AI, or verified IME input. No raw reports or sample uploaded.'
           }
