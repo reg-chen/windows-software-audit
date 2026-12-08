@@ -95,7 +95,7 @@ try {
         if ($sig.Status -ne 'Valid' -or $sig.SHA256 -ne $ExpectedSha256 -or $sig.Subject -notmatch [regex]::Escape($Publisher)) { throw 'Installer identity validation failed.' }
         $SysmonPath=(Resolve-Path -LiteralPath $SysmonPath).Path
         $sysSig=Signature $SysmonPath
-        if ($sysSig.Status -ne 'Valid' -or $sysSig.Subject -notmatch 'CN=Microsoft Corporation(?:,|$)') { throw 'Sysmon signature validation failed.' }
+        if ($sysSig.Status -ne 'Valid' -or $sysSig.Subject -notmatch '(?i)(?:^|,\s*)O=Microsoft Corporation(?:,|$)' -or $sysSig.Subject -notmatch '(?i)(?:^|,\s*)CN=(?:Microsoft Windows Publisher|Microsoft Corporation)(?:,|$)') { throw 'Sysmon signature validation failed.' }
         if (Get-Service -Name Sysmon,Sysmon64 -ErrorAction SilentlyContinue) { throw 'Existing Sysmon service detected; use a fresh disposable VM.' }
         $config=Join-Path $OutputDirectory 'sysmon.xml'
         @'
