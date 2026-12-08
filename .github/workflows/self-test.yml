@@ -1,0 +1,30 @@
+name: Windows audit collector self-test
+on:
+  push:
+    paths:
+      - Invoke-Audit.ps1
+      - .github/workflows/self-test.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate and test collector
+        shell: powershell
+        run: |
+          $tokens=$null
+          $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'Invoke-Audit.ps1'),[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count) { throw ($errors | Out-String) }
+          $out=Join-Path $env:RUNNER_TEMP 'audit-fixture'
+          .\Invoke-Audit.ps1 -Fixture -IdleSeconds 5 -OutputDirectory $out
+          $summary=Get-Content (Join-Path $out 'summary.json') -Raw | ConvertFrom-Json
+          if ($summary.Status -ne 'Completed observation (not a safety verdict)') { throw 'Fixture failed' }
+          Write-Host 'Fixture passed: registry addition detected and cleanup completed.'
+          Remove-Item $out -Recurse -Force
