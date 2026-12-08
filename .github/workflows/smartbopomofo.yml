@@ -1,0 +1,83 @@
+name: SmartBopomofo v1.0.0 integration test
+on:
+  push:
+    paths:
+      - .github/workflows/smartbopomofo.yml
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: smartbopomofo-integration
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Test collector against pinned official installer
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $ProgressPreference='SilentlyContinue'
+          $root=Join-Path $env:RUNNER_TEMP 'smartbopomofo-integration'
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+          $installer=Join-Path $root 'SmartBopomofo_v1.0.0-Installer.exe'
+          $collector=Join-Path $root 'Invoke-Audit.ps1'
+          $reports=Join-Path $root 'reports'
+          $zip=Join-Path $root 'Sysmon.zip'
+          $expected='aa1868cef42967568700d434f76780653bc32d2ba7ed415f8c598123c6f40320'
+          Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/reg-chen/windows-software-audit/$env:GITHUB_SHA/Invoke-Audit.ps1" -OutFile $collector
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://dl.smartbopomofo.com/SmartBopomofo_v1.0.0-Installer.exe' -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $expected) { throw 'Downloaded installer does not match the reviewed sample.' }
+          $sig=Get-AuthenticodeSignature -LiteralPath $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(?i)(?:^|,\s*)CN=TuoYu Technology LTD\.(?:,|$)') { throw 'Installer publisher/signature mismatch.' }
+          Write-Host 'Official installer hash and Windows Authenticode validation passed.'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://download.sysinternals.com/files/Sysmon.zip' -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $root 'sysmon')
+          try {
+            & $collector -InstallerPath $installer -ExpectedSha256 $expected -Publisher 'TuoYu Technology LTD.' -DisposableVM -AllowHostedIntegrationTest -AutoUninstallNewEntry -SysmonPath (Join-Path $root 'sysmon\Sysmon64.exe') -IdleSeconds 180 -OutputDirectory $reports
+          } finally {
+            function Read-Report($name) {
+              $p=Join-Path $reports ($name+'.json')
+              if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json }
+            }
+            function Print-Report($name,$data) {
+              Write-Host ($name+': '+(ConvertTo-Json -InputObject $data -Compress -Depth 7))
+            }
+            $summary=Read-Report 'summary'
+            if ($summary) {
+              Print-Report 'Observation' ($summary | Select-Object Status,InputTest,Sysmon,InstallExitCode,UninstallExitCode,Uninstall,ErrorStage,SysmonExportError,EventCounts,SysmonOldestRecord,StartedUtc,IdleStartUtc,FinishedUtc)
+            }
+            $apps=@(Read-Report 'new-applications' | Where-Object { $_ })
+            Print-Report 'New applications' @($apps | Select-Object DisplayName,DisplayVersion,Publisher)
+            $bins=@(Read-Report 'installed-binaries' | Where-Object { $_ })
+            Print-Report 'Scoped installed binary signatures (max 200 per detected install directory)' @($bins | ForEach-Object { [pscustomobject]@{Name=[IO.Path]::GetFileName($_.Path);Status=$_.Status;Subject=$_.Subject;SHA256=$_.SHA256} })
+            foreach ($name in 'install-delta','remaining-delta') {
+              $d=Read-Report $name
+              if ($d) {
+                Print-Report "$name counts (system-wide, background noise included)" @($d.PSObject.Properties | ForEach-Object { [pscustomobject]@{Category=$_.Name;Added=@($_.Value | Where-Object Change -eq '=>').Count;Removed=@($_.Value | Where-Object Change -eq '<=').Count} })
+                Print-Report "$name added services" @($d.Services | Where-Object Change -eq '=>' | ForEach-Object {$_.Item.Name} | Select-Object -First 30)
+                Print-Report "$name added tasks" @($d.Tasks | Where-Object Change -eq '=>' | ForEach-Object {$_.Item.Path+$_.Item.Name} | Select-Object -First 30)
+                Print-Report "$name TSF registry keys" @($d.Registry | Where-Object { $_.Item.Key -match '\\CTF\\TIP' } | ForEach-Object {$_.Change+' '+$_.Item.Key} | Sort-Object -Unique | Select-Object -First 60)
+              }
+            }
+            $events=@(Read-Report 'sysmon-events' | Where-Object { $_ })
+            $creation=@($events | Where-Object Id -eq 1)
+            $known=@($bins.Path)
+            $ids=New-Object 'System.Collections.Generic.HashSet[string]'
+            foreach ($e in $creation) {
+              if (($e.Data.Image -ieq $installer -or $e.Data.Image -iin $known) -and $e.Data.ProcessGuid) { [void]$ids.Add($e.Data.ProcessGuid) }
+            }
+            do {
+              $count=$ids.Count
+              foreach ($e in $creation) {
+                if ($e.Data.ParentProcessGuid -and $ids.Contains($e.Data.ParentProcessGuid) -and $e.Data.ProcessGuid) { [void]$ids.Add($e.Data.ProcessGuid) }
+              }
+            } while ($ids.Count -gt $count)
+            $related=@($events | Where-Object { $_.Data.ProcessGuid -and $ids.Contains($_.Data.ProcessGuid) })
+            Print-Report 'Attributed event counts (process tree and detected installed binary paths only)' @($related | Group-Object Id | Select-Object Name,Count)
+            Print-Report 'Attributed processes' @($related | Where-Object Id -eq 1 | ForEach-Object {[IO.Path]::GetFileName($_.Data.Image)} | Sort-Object -Unique)
+            Print-Report 'Attributed network endpoints' @($related | Where-Object { $_.Id -eq 3 -and $_.Data.DestinationIp -match '^[0-9a-fA-F:.]+$' } | ForEach-Object { [pscustomobject]@{Image=[IO.Path]::GetFileName($_.Data.Image);Protocol=$_.Data.Protocol;IP=$_.Data.DestinationIp;Port=$_.Data.DestinationPort} } | Sort-Object Image,Protocol,IP,Port -Unique | Select-Object -First 100)
+            Print-Report 'Attributed DNS names (bounded)' @($related | Where-Object { $_.Id -eq 22 -and $_.Data.QueryName -match '^[a-zA-Z0-9.-]{1,100}$' } | ForEach-Object {$_.Data.QueryName} | Sort-Object -Unique | Select-Object -First 50)
+            Write-Host 'Scope: installation, idle and attempted uninstall only; no account, AI, or verified IME input. No raw reports or sample uploaded.'
+            if (-not $summary -or $summary.SysmonExportError -or $summary.Sysmon -ne 'Enabled' -or -not $ids.Count) { throw 'Insufficient monitoring evidence; do not interpret as a clean result.' }
+          }
