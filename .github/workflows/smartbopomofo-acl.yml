@@ -1,0 +1,27 @@
+name: SmartBopomofo ACL fixture
+on:
+  push:
+    paths:
+      - .github/workflows/smartbopomofo-acl.yml
+      - tests/Invoke-SmartBopomofoAcl.ps1
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: smartbopomofo-integration
+  cancel-in-progress: false
+jobs:
+  acl:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Validate installer and inspect DACLs
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $script=Join-Path $env:RUNNER_TEMP 'Invoke-SmartBopomofoAcl.ps1'
+          Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/reg-chen/windows-software-audit/$env:GITHUB_SHA/tests/Invoke-SmartBopomofoAcl.ps1" -OutFile $script
+          $tokens=$null
+          $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile($script,[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count) { throw ($errors | Out-String) }
+          & $script
