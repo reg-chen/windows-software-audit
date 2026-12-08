@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - .github/workflows/smartbopomofo.yml
+      - Invoke-Audit.ps1
   workflow_dispatch:
 permissions: {}
 concurrency:
