@@ -25,7 +25,26 @@ function Report($label,$value) {
 function Get-DaclRecord([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return [pscustomobject]@{Path=$path;Exists=$false} }
     try {
-        $acl=Get-Acl -LiteralPath $path -ErrorAction Stop
+        # Read registry security directly using the 64-bit registry view. The
+        # PowerShell provider in this runner reported existing keys as missing.
+        $regPath=$path -replace '^Microsoft\.PowerShell\.Core\\Registry::','' -replace '^Registry::',''
+        if ($regPath -match '^(HKLM:|HKEY_LOCAL_MACHINE|HKCU:|HKEY_CURRENT_USER)\\(.+)$') {
+            $hive=if ($Matches[1] -in 'HKLM:','HKEY_LOCAL_MACHINE') {[Microsoft.Win32.RegistryHive]::LocalMachine} else {[Microsoft.Win32.RegistryHive]::CurrentUser}
+            $subPath=$Matches[2]
+            $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,[Microsoft.Win32.RegistryView]::Registry64)
+            $key=$null
+            try {
+                $key=$base.OpenSubKey($subPath,[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree,[Security.AccessControl.RegistryRights]::ReadKey)
+                if ($null -eq $key) { throw "Registry key could not be opened: $subPath" }
+                $sections=[Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group
+                $acl=$key.GetAccessControl($sections)
+            } finally {
+                if ($null -ne $key) { $key.Dispose() }
+                $base.Dispose()
+            }
+        } else {
+            $acl=Get-Acl -LiteralPath $path -ErrorAction Stop
+        }
         $rules=@(foreach ($ace in $acl.Access) {
             $sid=try { $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { [string]$ace.IdentityReference }
             $rights=if ($ace.PSObject.Properties['FileSystemRights']) {[string]$ace.FileSystemRights} elseif ($ace.PSObject.Properties['RegistryRights']) {[string]$ace.RegistryRights} else {'Unknown'}
@@ -33,6 +52,14 @@ function Get-DaclRecord([string]$path) {
         })
         [pscustomobject]@{Path=$path;Exists=$true;Owner=$acl.Owner;Protected=$acl.AreAccessRulesProtected;SDDL=$acl.Sddl;Rules=$rules}
     } catch { [pscustomobject]@{Path=$path;Exists=$true;Error=$_.Exception.Message} }
+}
+# Fail before running the installer if the registry security reader is broken.
+foreach ($probe in 'HKLM:\SOFTWARE','HKCU:\Software') {
+    $test=Get-DaclRecord $probe
+    if (-not $test.Exists -or $test.Error -or -not $test.SDDL) {
+        Report 'ACL preflight failed' $test
+        throw 'Registry DACL reader preflight failed.'
+    }
 }
 # Parent directories and registry parent keys are recorded before and after.
 $baseline=@($env:ProgramFiles,$installDir,(Join-Path $installDir 'Data'))
@@ -42,6 +69,7 @@ $baseline=@($baseline | Sort-Object -Unique)
 if (Test-Path -LiteralPath $installDir) { throw 'Fixture requires a clean installation directory.' }
 $before=@($baseline | ForEach-Object { Get-DaclRecord $_ })
 foreach ($record in $before) { Report 'Before ACL' $record }
+if (@($before | Where-Object {$_.Error}).Count) { throw 'Baseline ACL read failed before installation.' }
 Invoke-WebRequest -UseBasicParsing -Uri 'https://dl.smartbopomofo.com/SmartBopomofo_v1.0.0-Installer.exe' -OutFile $installer
 if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne 'aa1868cef42967568700d434f76780653bc32d2ba7ed415f8c598123c6f40320') { throw 'Installer hash mismatch.' }
 $sig=Get-AuthenticodeSignature -LiteralPath $installer
@@ -99,7 +127,7 @@ foreach ($g in @($after | Where-Object {$_.Exists -and -not $_.Error} | Group-Ob
 }
 foreach ($record in $before) {
     $new=@($after | Where-Object Path -eq $record.Path | Select-Object -First 1)
-    if ($new.Count) { Report 'Baseline comparison' ([pscustomobject]@{Path=$record.Path;BeforeExists=$record.Exists;AfterExists=$new[0].Exists;SDDLChanged=($record.SDDL -ne $new[0].SDDL)}) }
+    if ($new.Count) { Report 'Baseline comparison' ([pscustomobject]@{Path=$record.Path;BeforeExists=$record.Exists;AfterExists=$new[0].Exists;SDDLChanged=($record.SDDL -ne $new[0].SDDL);Comparable=($record.Exists -and $new[0].Exists -and -not $record.Error -and -not $new[0].Error)}) }
 }
 Report 'Data file inventory' @($dataFiles.ToArray())
 Report 'Reparse points not followed' @($reparse)
