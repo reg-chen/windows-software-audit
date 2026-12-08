@@ -125,6 +125,17 @@ function Print-Network($label,$set) {
     Print-Report "$label DNS" @($set | Where-Object { $_.Id -eq 22 -and $_.Data.QueryName -match '^[a-zA-Z0-9.-]{1,100}$' } | ForEach-Object {$_.Data.QueryName} | Sort-Object -Unique | Select-Object -First 50)
 }
 Print-Report 'Attributed process names' @($related | Where-Object Id -eq 1 | ForEach-Object {[IO.Path]::GetFileName($_.Data.Image)} | Sort-Object -Unique)
+# Show executable identity, parent identity and selected switches, not raw command lines.
+# This is sufficient to distinguish common installer tools without exposing arbitrary arguments.
+$toolsOfInterest=@('powershell.exe','cmd.exe','csc.exe','cvtres.exe','icacls.exe','regsvr32.exe','VC_redist.x64.exe','VC_redist.x86.exe')
+foreach ($e in @($related | Where-Object { $_.Id -eq 1 -and [IO.Path]::GetFileName($_.Data.Image) -in $toolsOfInterest } | Sort-Object TimeUtc)) {
+    $command=[string]$e.Data.CommandLine
+    $switches=@([regex]::Matches($command,'(?i)(?:^|\s)[/-](?:[a-z][a-z0-9_-]{0,31})(?=[:=\s]|$)') | ForEach-Object { $_.Value.Trim() } | Sort-Object -Unique)
+    $features=@([regex]::Matches($command,'(?i)\b(?:Add-Type|New-ItemProperty|Set-ItemProperty|Remove-ItemProperty|Register-ScheduledTask|Unregister-ScheduledTask|Start-Process|Get-ItemProperty|Invoke-WebRequest|Invoke-RestMethod|DownloadString|FromBase64String|EncodedCommand|ExecutionPolicy|bypass|regsvr32|icacls|grant|inheritance|quiet|norestart)\b') | ForEach-Object {$_.Value} | Sort-Object -Unique)
+    $hashAlgorithm=[Security.Cryptography.SHA256]::Create()
+    try { $commandHash=([BitConverter]::ToString($hashAlgorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes($command)))).Replace('-','') } finally {$hashAlgorithm.Dispose()}
+    Print-Report 'Installer tool process' ([pscustomobject]@{TimeUtc=$e.TimeUtc;Image=[IO.Path]::GetFileName($e.Data.Image);PID=$e.Data.ProcessId;Parent=[IO.Path]::GetFileName($e.Data.ParentImage);Switches=$switches;RecognizedTerms=$features;CommandLineSHA256=$commandHash})
+}
 Print-Network 'Attributed' $related
 Print-Report 'Other hosts loading installed modules' @($hostEvents | Where-Object { $_.Id -eq 7 -and $_.Data.ImageLoaded -iin $known } | ForEach-Object { [pscustomobject]@{Host=[IO.Path]::GetFileName($_.Data.Image);Module=[IO.Path]::GetFileName($_.Data.ImageLoaded)} } | Sort-Object Host,Module -Unique | Select-Object -First 100)
 Print-Network 'Host process (not causal attribution)' $hostEvents
@@ -138,6 +149,34 @@ if (Test-Path -LiteralPath $csv) {
     foreach ($e in $hostEvents) {
         if ($e.Data.ProcessId -and $e.Data.Image) { $hostKeys[([string]$e.Data.ProcessId+'|'+[IO.Path]::GetFileName($e.Data.Image))]=$true }
     }
+    # Report only selected path metadata, never Procmon Detail or registry values.
+    # Runner profile names and SIDs are normalized before public output.
+    function Safe-AuditPath([string]$value) {
+        $value=$value -replace '(?i)([A-Z]:\\Users\\)[^\\]+','$1<user>'
+        $value=$value -replace '(?i)S-1-5-21-(?:\d+-){2}\d+-\d+','<user-sid>'
+        $value=$value -replace '[\x00-\x1f\x7f]','?'
+        if ($value.Length -gt 320) { $value=$value.Substring(0,320)+' [truncated]' }
+        $value
+    }
+    $captureAnchor=[DateTimeOffset]::Parse($summary.StartedUtc).LocalDateTime
+    $idleStart=[DateTimeOffset]::Parse($summary.IdleStartUtc).LocalDateTime
+    $idleEnd=$idleStart.AddSeconds(180)
+    $installEvent=@($creation | Where-Object { $_.Data.Image -ieq $installer } | Sort-Object TimeUtc | Select-Object -First 1)
+    $installStart=if ($installEvent.Count) { [DateTimeOffset]::Parse($installEvent[0].TimeUtc).LocalDateTime } else { $captureAnchor }
+    function Get-Phase([string]$time) {
+        $parsed=[datetime]::MinValue
+        if (-not [datetime]::TryParse($time,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::NoCurrentDateDefault,[ref]$parsed)) { return 'Unknown' }
+        $at=$captureAnchor.Date.Add($parsed.TimeOfDay)
+        if ($at -lt $captureAnchor.AddHours(-12)) { $at=$at.AddDays(1) }
+        elseif ($at -gt $captureAnchor.AddHours(12)) { $at=$at.AddDays(-1) }
+        if ($at -lt $installStart) { return 'Pre-install' }
+        if ($at -lt $idleStart) { return 'Install' }
+        if ($at -lt $idleEnd) { return 'Idle' }
+        return 'Post-observation'
+    }
+    $sensitive=@{}
+    $sensitiveLimit=500
+    $sensitiveOmitted=0
     $counts=@{}
     $total=0
     $matched=0
@@ -154,12 +193,29 @@ if (Test-Path -LiteralPath $csv) {
             elseif ($path -match '(?i)\\AppData\\') {'AppData'}
             elseif ($path -match '(?i)^HK') {'Registry'}
             else {'Other'}
+        if ($category -in 'Credential-store path','User files' -and (
+            $_.Operation -in 'ReadFile','WriteFile','RegQueryValue','RegSetValue','QueryDirectory','CreateFile','RegOpenKey' -or
+            $_.Operation -match '^(SetRename|SetDisposition|SetSecurity)'
+        )) {
+            # Aggregate repeated operations without printing file contents or value data.
+            $phase=Get-Phase $_.'Time of Day'
+            $safePath=Safe-AuditPath $path
+            $sKey=ConvertTo-Json -Compress -InputObject @($group,$phase,$_.'Process Name',[string]$_.PID,$category,$_.Operation,$_.Result,$safePath)
+            if ($sensitive.ContainsKey($sKey)) { $sensitive[$sKey].Count++ }
+            elseif ($sensitive.Count -lt $sensitiveLimit) {
+                $sensitive[$sKey]=[pscustomobject]@{Group=$group;Phase=$phase;Process=$_.'Process Name';PID=$_.PID;Category=$category;Operation=$_.Operation;Result=$_.Result;Path=$safePath;Count=1}
+            } else { $sensitiveOmitted++ }
+        }
         $bucket=$group+'|'+$category+'|'+$_.Operation+'|'+$_.Result
         if (-not $counts.ContainsKey($bucket)) { $counts[$bucket]=0 }
         $counts[$bucket]++
     }
     Print-Report 'Procmon event totals' ([pscustomobject]@{All=$total;Attributed=$matched;Host=$hostMatched})
     Print-Report 'Procmon credential-store and user-file operations (path categories only)' @($counts.GetEnumerator() | Where-Object Key -match '\|(Credential-store path|User files)\|' | Sort-Object Value -Descending | Select-Object -First 60 | ForEach-Object {[pscustomobject]@{CategoryOperationResult=$_.Key;Count=$_.Value}})
+    Print-Report 'Sensitive event detail coverage' ([pscustomobject]@{UniqueGroups=$sensitive.Count;OmittedEvents=$sensitiveOmitted;PhaseClock='Procmon local time; estimated using Sysmon installer start and collector idle boundary';PathValues='Redacted profile names and SIDs; no file content or registry value data'})
+    foreach ($entry in @($sensitive.Values | Sort-Object Category,Phase,Process,Path,Operation,Result)) {
+        Print-Report 'Sensitive operation' $entry
+    }
     Print-Report 'Procmon top attributed/host operations' @($counts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 60 | ForEach-Object {[pscustomobject]@{CategoryOperationResult=$_.Key;Count=$_.Value}})
     if (-not $total -or -not $matched) { throw 'Procmon has no attributed events; observation incomplete.' }
 }
